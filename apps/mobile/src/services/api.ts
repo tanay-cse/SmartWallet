@@ -80,8 +80,8 @@ export function getApiBaseUrl(): string {
     // ignore
   }
 
-  // Physical Android devices running Expo Go reach the dev machine via LAN IP (172.16.221.113)
-  return Platform.OS === 'android' ? 'http://172.16.221.113:3000/api' : 'http://localhost:3000/api';
+  // Physical Android devices running Expo Go reach the dev machine via current LAN IP (172.16.215.241)
+  return Platform.OS === 'android' ? 'http://172.16.215.241:3000/api' : 'http://localhost:3000/api';
 }
 
 /**
