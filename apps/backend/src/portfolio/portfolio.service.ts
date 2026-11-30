@@ -7,10 +7,16 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
+  BucketAllocation,
   CreateOrderDto,
+  InstrumentResponse,
   OrderFilterDto,
+  PortfolioHoldingResponse,
+  PortfolioSummaryResponse,
   TradeOrderResponse,
 } from './portfolio.types';
+import { isInstrumentStale } from './portfolio-instruments.service';
+import { xirr, CashFlow } from './xirr.util';
 
 /**
  * Executes OPEN limit orders whose price condition is now met.
@@ -553,5 +559,162 @@ export class PortfolioService {
       createdAt: o.createdAt,
       simulated: true as const,
     }));
+  }
+
+  /**
+   * Retrieves all holdings for a user with current market value, PnL and day changes.
+   */
+  async getHoldings(userId: string): Promise<PortfolioHoldingResponse[]> {
+    const holdings = await this.prisma.portfolioHolding.findMany({
+      where: { userId },
+      include: { instrument: true },
+      orderBy: { instrumentId: 'asc' },
+    });
+
+    const now = new Date();
+    return holdings.map((h) => {
+      const inst = h.instrument;
+      const currentPrice = inst.price;
+      const quantity = h.quantity;
+      const avgPrice = h.avgPrice;
+      const invested = Math.round(quantity * avgPrice * 100) / 100;
+      const currentValue = Math.round(quantity * currentPrice * 100) / 100;
+      const pnl = Math.round((currentValue - invested) * 100) / 100;
+      const pnlPct =
+        invested > 0
+          ? Math.round(((currentValue - invested) / invested) * 10000) / 100
+          : 0;
+      const dayChange =
+        inst.prevClose > 0
+          ? Math.round(quantity * (currentPrice - inst.prevClose) * 100) / 100
+          : 0;
+
+      const instrumentResponse: InstrumentResponse = {
+        ...inst,
+        stale: isInstrumentStale(inst, now),
+      };
+
+      return {
+        holdingId: h.holdingId,
+        instrumentId: h.instrumentId,
+        symbol: inst.symbol,
+        name: inst.name,
+        assetClass: inst.assetClass,
+        category: inst.category,
+        bucket: inst.bucket,
+        quantity,
+        avgPrice,
+        price: currentPrice,
+        currentValue,
+        invested,
+        pnl,
+        pnlPct,
+        dayChange,
+        instrument: instrumentResponse,
+      };
+    });
+  }
+
+  /**
+   * Calculates overall portfolio valuation, PnL, XIRR, and asset allocation across buckets.
+   */
+  async getSummary(userId: string): Promise<PortfolioSummaryResponse> {
+    const holdings = await this.getHoldings(userId);
+
+    let totalInvested = 0;
+    let totalCurrentValue = 0;
+    let totalDayChange = 0;
+
+    const bucketValues: Record<'EQUITY' | 'DEBT' | 'COMMODITY', number> = {
+      EQUITY: 0,
+      DEBT: 0,
+      COMMODITY: 0,
+    };
+
+    let oldestLastUpdated: Date | null = null;
+    let isAnyStale = false;
+
+    for (const h of holdings) {
+      totalInvested += h.invested;
+      totalCurrentValue += h.currentValue;
+      totalDayChange += h.dayChange;
+
+      const bucket = (h.bucket || 'EQUITY').toUpperCase() as
+        | 'EQUITY'
+        | 'DEBT'
+        | 'COMMODITY';
+      if (bucketValues[bucket] !== undefined) {
+        bucketValues[bucket] += h.currentValue;
+      } else {
+        bucketValues.EQUITY += h.currentValue;
+      }
+
+      if (h.instrument.lastUpdated) {
+        const lu = new Date(h.instrument.lastUpdated);
+        if (!oldestLastUpdated || lu < oldestLastUpdated) {
+          oldestLastUpdated = lu;
+        }
+      }
+
+      if (h.instrument.stale) {
+        isAnyStale = true;
+      }
+    }
+
+    totalInvested = Math.round(totalInvested * 100) / 100;
+    totalCurrentValue = Math.round(totalCurrentValue * 100) / 100;
+    totalDayChange = Math.round(totalDayChange * 100) / 100;
+    const totalPnl = Math.round((totalCurrentValue - totalInvested) * 100) / 100;
+    const totalPnlPct =
+      totalInvested > 0
+        ? Math.round(((totalCurrentValue - totalInvested) / totalInvested) * 10000) /
+          100
+        : 0;
+
+    const computeBucket = (val: number): BucketAllocation => ({
+      value: Math.round(val * 100) / 100,
+      pct:
+        totalCurrentValue > 0
+          ? Math.round((val / totalCurrentValue) * 10000) / 100
+          : 0,
+    });
+
+    const allocation = {
+      EQUITY: computeBucket(bucketValues.EQUITY),
+      DEBT: computeBucket(bucketValues.DEBT),
+      COMMODITY: computeBucket(bucketValues.COMMODITY),
+    };
+
+    // Build cash flows for XIRR from executed orders + final positive flow today
+    const executedOrders = await this.prisma.tradeOrder.findMany({
+      where: { userId, status: 'EXECUTED' },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const cashFlows: CashFlow[] = executedOrders.map((o) => ({
+      date: o.createdAt,
+      amount: o.side === 'BUY' ? -o.amount : o.amount,
+    }));
+
+    if (totalCurrentValue > 0) {
+      cashFlows.push({
+        date: new Date(),
+        amount: totalCurrentValue,
+      });
+    }
+
+    const calculatedXirr = xirr(cashFlows);
+
+    return {
+      currentValue: totalCurrentValue,
+      invested: totalInvested,
+      pnl: totalPnl,
+      pnlPct: totalPnlPct,
+      dayChange: totalDayChange,
+      xirr: calculatedXirr,
+      allocation,
+      asOf: oldestLastUpdated,
+      stale: isAnyStale,
+    };
   }
 }

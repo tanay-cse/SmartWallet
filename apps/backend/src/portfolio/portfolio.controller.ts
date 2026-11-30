@@ -16,6 +16,8 @@ import {
   CreateOrderDto,
   IndexResponse,
   InstrumentResponse,
+  PortfolioHoldingResponse,
+  PortfolioSummaryResponse,
   TradeOrderResponse,
 } from './portfolio.types';
 
@@ -85,5 +87,19 @@ export class PortfolioController {
       limit: limit ? parseInt(limit, 10) : undefined,
       status,
     });
+  }
+
+  @Get('holdings')
+  async getHoldings(
+    @Request() req: { user: { userId: string } },
+  ): Promise<PortfolioHoldingResponse[]> {
+    return this.portfolioService.getHoldings(req.user.userId);
+  }
+
+  @Get('summary')
+  async getSummary(
+    @Request() req: { user: { userId: string } },
+  ): Promise<PortfolioSummaryResponse> {
+    return this.portfolioService.getSummary(req.user.userId);
   }
 }

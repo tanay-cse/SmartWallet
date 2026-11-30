@@ -69,3 +69,43 @@ export interface OrderFilterDto {
   limit?: number;
   status?: string;
 }
+
+export interface PortfolioHoldingResponse {
+  holdingId: string;
+  instrumentId: string;
+  symbol: string;
+  name: string;
+  assetClass: string;
+  category: string;
+  bucket: string;
+  quantity: number;
+  avgPrice: number;
+  price: number;
+  currentValue: number;
+  invested: number;
+  pnl: number;
+  pnlPct: number;
+  dayChange: number;
+  instrument: InstrumentResponse;
+}
+
+export interface BucketAllocation {
+  value: number;
+  pct: number;
+}
+
+export interface PortfolioSummaryResponse {
+  currentValue: number;
+  invested: number;
+  pnl: number;
+  pnlPct: number;
+  dayChange: number;
+  xirr: number | null;
+  allocation: {
+    EQUITY: BucketAllocation;
+    DEBT: BucketAllocation;
+    COMMODITY: BucketAllocation;
+  };
+  asOf: Date | null;
+  stale: boolean;
+}
