@@ -63,12 +63,14 @@ import {
   fetchIndices,
   fetchOrders,
   fetchPortfolioSummary,
+  fetchSips,
   fetchTransactions,
   fetchUserCards,
   isMockInvestEnabled,
   placeInvestOrder,
   registerRecentTransaction,
   searchInstruments,
+  toggleSipStatus,
 } from '../services/api';
 
 type PriceMap = Record<string, { price: number; dayChangePct: number }>;
@@ -167,13 +169,15 @@ export function InvestScreen() {
     if (isMockInvestEnabled()) return;
 
     try {
-      const [summaryRes, holdingsRes, indicesRes, instRes, ordersRes] = await Promise.all([
-        fetchPortfolioSummary(),
-        fetchHoldings(),
-        fetchIndices(),
-        searchInstruments('all'),
-        fetchOrders(),
-      ]);
+      const [summaryRes, holdingsRes, indicesRes, instRes, ordersRes, sipsRes] =
+        await Promise.all([
+          fetchPortfolioSummary(),
+          fetchHoldings(),
+          fetchIndices(),
+          searchInstruments('all'),
+          fetchOrders(),
+          fetchSips(),
+        ]);
 
       if (summaryRes) {
         setSummary(summaryRes);
@@ -209,6 +213,10 @@ export function InvestScreen() {
 
       if (ordersRes && ordersRes.length > 0) {
         setOrders(ordersRes);
+      }
+
+      if (sipsRes && sipsRes.length > 0) {
+        setSips(sipsRes);
       }
     } catch (err) {
       console.warn('[InvestScreen] Error fetching live data, keeping mock fallback:', err);
@@ -635,15 +643,41 @@ export function InvestScreen() {
     setTimeout(() => openTrade({ instrumentId, step: 'detail' }), 350);
   };
 
-  const toggleSipPause = (sip: Sip) => {
+  const instrumentMap = useMemo(() => {
+    const map = { ...INSTRUMENT_MAP };
+    for (const inst of instruments) {
+      map[inst.id] = inst;
+    }
+    return map;
+  }, [instruments]);
+
+  const toggleSipPause = async (sip: Sip) => {
+    const prevStatus = sip.status;
+    const nextStatus = prevStatus === 'ACTIVE' ? 'PAUSED' : 'ACTIVE';
+
+    // 1. Optimistic update
     setSips((prev) =>
-      prev.map((s) =>
-        s.id === sip.id ? { ...s, status: s.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE' } : s
-      )
+      prev.map((s) => (s.id === sip.id ? { ...s, status: nextStatus } : s))
     );
+
+    if (isMockInvest) return;
+
+    // 2. Persist to backend with rollback on failure
+    try {
+      await toggleSipStatus(sip.id, prevStatus);
+    } catch (err: any) {
+      setSips((prev) =>
+        prev.map((s) => (s.id === sip.id ? { ...s, status: prevStatus } : s))
+      );
+      Alert.alert(
+        'SIP Update Failed',
+        err?.message || 'Could not update SIP status. Please try again.',
+        [{ text: 'OK', style: 'default' }]
+      );
+    }
   };
 
-  const tradeInstrument = tradeIntent ? INSTRUMENT_MAP[tradeIntent.instrumentId] ?? null : null;
+  const tradeInstrument = tradeIntent ? instrumentMap[tradeIntent.instrumentId] ?? null : null;
   const tradeLive = tradeIntent ? prices[tradeIntent.instrumentId] : undefined;
 
   // ==========================================
@@ -796,7 +830,7 @@ export function InvestScreen() {
         <View style={styles.section}>
           <SipSection
             sips={sips}
-            instruments={INSTRUMENT_MAP}
+            instruments={instrumentMap}
             onSelect={(sip) => openTrade({ instrumentId: sip.instrumentId, step: 'detail' })}
             onStartNew={() => openDiscover('mf')}
             onTogglePause={toggleSipPause}
@@ -831,7 +865,7 @@ export function InvestScreen() {
         <View style={styles.section}>
           <RecentOrders
             orders={orders}
-            instruments={INSTRUMENT_MAP}
+            instruments={instrumentMap}
             onSelect={(o) => openTrade({ instrumentId: o.instrumentId, step: 'detail' })}
           />
         </View>

@@ -1,5 +1,6 @@
 import { NativeModules, Platform } from 'react-native';
 import {
+  INITIAL_SIPS,
   INSTRUMENTS,
   INSTRUMENT_MAP,
   MARKET_INDICES,
@@ -11,6 +12,7 @@ import {
   InvestOrder,
   MarketIndex,
   RiskLevel,
+  Sip,
 } from '../types/invest';
 
 export interface InitiateUpiPaymentInput {
@@ -1064,6 +1066,102 @@ export async function createSip(input: CreateSipInput): Promise<CreateSipResult>
 
   return await response.json();
 }
+
+/**
+ * Fetches user's active/paused SIP mandates.
+ * Calls GET /api/portfolio/sips.
+ */
+export async function fetchSips(): Promise<Sip[]> {
+  if (isMockInvestEnabled()) return INITIAL_SIPS;
+  try {
+    const token = await ensureAccessToken();
+    const baseUrl = getApiBaseUrl();
+
+    const response = await fetchWithTimeout(
+      `${baseUrl}/portfolio/sips`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+      5000
+    );
+
+    if (!response.ok) return INITIAL_SIPS;
+    const data = await response.json();
+    if (!Array.isArray(data)) return INITIAL_SIPS;
+
+    return data
+      .filter((s: any) => s.status !== 'CANCELLED')
+      .map((s: any) => ({
+        id: s.sipId,
+        instrumentId: s.instrumentId,
+        amount: s.amount,
+        dayOfMonth: s.dayOfMonth,
+        installmentsPaid: s.installmentsPaid,
+        status: s.status === 'PAUSED' ? 'PAUSED' : 'ACTIVE',
+      }));
+  } catch (err) {
+    console.warn('[API] Could not fetch SIPs, falling back to mock:', err);
+    return INITIAL_SIPS;
+  }
+}
+
+/**
+ * Pauses or resumes an active/paused SIP mandate.
+ * Calls PATCH /api/portfolio/sips/:id/status.
+ */
+export async function toggleSipStatus(
+  sipId: string,
+  currentStatus: 'ACTIVE' | 'PAUSED'
+): Promise<Sip> {
+  const nextStatus: 'ACTIVE' | 'PAUSED' = currentStatus === 'ACTIVE' ? 'PAUSED' : 'ACTIVE';
+  if (isMockInvestEnabled()) {
+    return {
+      id: sipId,
+      instrumentId: '',
+      amount: 0,
+      dayOfMonth: 1,
+      installmentsPaid: 0,
+      status: nextStatus,
+    };
+  }
+
+  const token = await ensureAccessToken();
+  const baseUrl = getApiBaseUrl();
+
+  const response = await fetchWithTimeout(
+    `${baseUrl}/portfolio/sips/${sipId}/status`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ status: nextStatus }),
+    },
+    5000
+  );
+
+  if (!response.ok) {
+    const errorBody = await response.json().catch(() => null);
+    throw new Error(
+      errorBody?.message || `Failed to update SIP status (HTTP ${response.status})`
+    );
+  }
+
+  const s = await response.json();
+  return {
+    id: s.sipId || sipId,
+    instrumentId: s.instrumentId,
+    amount: s.amount,
+    dayOfMonth: s.dayOfMonth,
+    installmentsPaid: s.installmentsPaid,
+    status: s.status === 'PAUSED' ? 'PAUSED' : 'ACTIVE',
+  };
+}
+
 
 
 
