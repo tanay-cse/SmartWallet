@@ -67,6 +67,7 @@ export type InvestOrder = {
   amount: number;
   time: number;
   status: OrderStatus;
+  gstAmount?: number;
 };
 
 export type OrderRequest = {

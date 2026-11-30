@@ -937,11 +937,133 @@ export async function fetchOrders(): Promise<InvestOrder[]> {
       amount: o.amount,
       time: new Date(o.createdAt).getTime(),
       status: o.status === 'CANCELLED' ? 'OPEN' : o.status,
+      gstAmount: o.gstAmount,
     }));
   } catch (err) {
     console.warn('[API] Could not fetch orders, falling back to mock:', err);
     return buildInitialOrders();
   }
 }
+
+export interface PlaceOrderInput {
+  instrumentId: string;
+  side: 'BUY' | 'SELL';
+  kind: 'LUMPSUM' | 'MARKET' | 'LIMIT';
+  quantity?: number;
+  amount?: number;
+  limitPrice?: number;
+  cardId?: string;
+}
+
+export interface PlaceOrderResult {
+  orderId: string;
+  userId: string;
+  instrumentId: string;
+  side: 'BUY' | 'SELL';
+  kind: 'LUMPSUM' | 'MARKET' | 'LIMIT';
+  status: 'OPEN' | 'EXECUTED' | 'CANCELLED';
+  quantity: number;
+  amount: number;
+  limitPrice?: number | null;
+  executedPrice?: number | null;
+  gstAmount?: number;
+  executedAt?: string | null;
+  createdAt: string;
+}
+
+export interface CreateSipInput {
+  instrumentId: string;
+  amount: number;
+  dayOfMonth: number;
+  cardId?: string;
+}
+
+export interface CreateSipResult {
+  sipId: string;
+  instrumentId: string;
+  amount: number;
+  dayOfMonth: number;
+  installmentsPaid: number;
+  status: string;
+  firstOrder?: PlaceOrderResult;
+}
+
+function parseOrderErrorMessage(status: number, rawMsg: any): string {
+  let msg = Array.isArray(rawMsg) ? rawMsg.join('. ') : String(rawMsg || '');
+  if (status === 403 || /kyc/i.test(msg)) {
+    return 'KYC not verified. Please complete your KYC verification to trade.';
+  }
+  if (/sell more than|insufficient/i.test(msg)) {
+    return 'Cannot sell more than your current holding.';
+  }
+  if (/no payment card|no card/i.test(msg)) {
+    return 'No active payment card found in your vault to fund this purchase.';
+  }
+  if (/below minimum/i.test(msg)) {
+    return msg;
+  }
+  return msg || `Order failed (HTTP ${status})`;
+}
+
+/**
+ * Places a trade order (stock/fund/gold) through backend API.
+ * Calls POST /api/portfolio/orders.
+ */
+export async function placeInvestOrder(input: PlaceOrderInput): Promise<PlaceOrderResult> {
+  const token = await ensureAccessToken();
+  const baseUrl = getApiBaseUrl();
+
+  const response = await fetchWithTimeout(
+    `${baseUrl}/portfolio/orders`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(input),
+    },
+    7000
+  );
+
+  if (!response.ok) {
+    const errorBody = await response.json().catch(() => null);
+    const readableError = parseOrderErrorMessage(response.status, errorBody?.message);
+    throw new Error(readableError);
+  }
+
+  return await response.json();
+}
+
+/**
+ * Creates a mutual fund SIP mandate through backend API.
+ * Calls POST /api/portfolio/sips.
+ */
+export async function createSip(input: CreateSipInput): Promise<CreateSipResult> {
+  const token = await ensureAccessToken();
+  const baseUrl = getApiBaseUrl();
+
+  const response = await fetchWithTimeout(
+    `${baseUrl}/portfolio/sips`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(input),
+    },
+    7000
+  );
+
+  if (!response.ok) {
+    const errorBody = await response.json().catch(() => null);
+    const readableError = parseOrderErrorMessage(response.status, errorBody?.message);
+    throw new Error(readableError);
+  }
+
+  return await response.json();
+}
+
 
 

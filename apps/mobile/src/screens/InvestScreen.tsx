@@ -57,11 +57,17 @@ import { bucketFor, computeXirr } from '../utils/invest';
 import {
   BackendHoldingItem,
   PortfolioSummary,
+  createSip,
+  fetchCardSummary,
   fetchHoldings,
   fetchIndices,
   fetchOrders,
   fetchPortfolioSummary,
+  fetchTransactions,
+  fetchUserCards,
   isMockInvestEnabled,
+  placeInvestOrder,
+  registerRecentTransaction,
   searchInstruments,
 } from '../services/api';
 
@@ -433,73 +439,188 @@ export function InvestScreen() {
   const heldIds = useMemo(() => new Set(holdings.map((h) => h.instrumentId)), [holdings]);
 
   // ==========================================
-  // Order execution (frontend sandbox — no backend calls)
+  // Order execution (live API with mock fallback)
   // ==========================================
-  const executeOrder = useCallback((req: OrderRequest): InvestOrder | null => {
-    const inst = INSTRUMENT_MAP[req.instrumentId];
-    const live = pricesRef.current[req.instrumentId];
-    if (!inst || !live) return null;
+  const executeOrder = useCallback(
+    async (req: OrderRequest): Promise<InvestOrder | null> => {
+      // 1. If mock invest flag is enabled, run local sandbox simulation
+      if (isMockInvestEnabled()) {
+        const inst = INSTRUMENT_MAP[req.instrumentId];
+        const live = pricesRef.current[req.instrumentId];
+        if (!inst || !live) return null;
 
-    const now = Date.now();
-    let quantity = 0;
-    let price = live.price;
-    let amount = 0;
-    let status: InvestOrder['status'] = 'EXECUTED';
-    let costPerUnit = live.price;
+        const now = Date.now();
+        let quantity = 0;
+        let price = live.price;
+        let amount = 0;
+        let status: InvestOrder['status'] = 'EXECUTED';
+        let costPerUnit = live.price;
 
-    if (inst.assetClass === 'stock') {
-      quantity = req.quantity ?? 0;
-      if (req.kind === 'LIMIT' && req.limitPrice) {
-        const fillable = req.side === 'BUY' ? req.limitPrice >= live.price : req.limitPrice <= live.price;
-        if (!fillable) {
-          status = 'OPEN';
-          price = req.limitPrice;
+        if (inst.assetClass === 'stock') {
+          quantity = req.quantity ?? 0;
+          if (req.kind === 'LIMIT' && req.limitPrice) {
+            const fillable =
+              req.side === 'BUY'
+                ? req.limitPrice >= live.price
+                : req.limitPrice <= live.price;
+            if (!fillable) {
+              status = 'OPEN';
+              price = req.limitPrice;
+            }
+          }
+          amount = Math.round(quantity * price * 100) / 100;
+          costPerUnit = price;
+        } else {
+          amount = req.amount ?? 0;
+          const gst = inst.assetClass === 'gold' && req.side === 'BUY' ? 1 + GST_RATE : 1;
+          quantity = Math.round((amount / (live.price * gst)) * 10000) / 10000;
+          costPerUnit = quantity > 0 ? amount / quantity : live.price;
         }
-      }
-      amount = Math.round(quantity * price * 100) / 100;
-      costPerUnit = price;
-    } else {
-      amount = req.amount ?? 0;
-      const gst = inst.assetClass === 'gold' && req.side === 'BUY' ? 1 + GST_RATE : 1;
-      quantity = Math.round((amount / (live.price * gst)) * 10000) / 10000;
-      costPerUnit = quantity > 0 ? amount / quantity : live.price;
-    }
 
-    const order: InvestOrder = {
-      id: makeOrderId(now),
-      instrumentId: inst.id,
-      side: req.side,
-      kind: req.kind,
-      quantity,
-      price,
-      amount,
-      time: now,
-      status,
-    };
-
-    setOrders((prev) => [order, ...prev]);
-
-    if (status === 'EXECUTED' && quantity > 0) {
-      setHoldings((prev) => applyFill(prev, inst.id, req.side, quantity, costPerUnit));
-      setCashflows((prev) => [...prev, { date: now, amount: req.side === 'BUY' ? -amount : amount }]);
-    }
-
-    if (req.kind === 'SIP' && req.sipDay) {
-      setSips((prev) => [
-        ...prev,
-        {
-          id: `sip-${now}`,
+        const order: InvestOrder = {
+          id: makeOrderId(now),
           instrumentId: inst.id,
+          side: req.side,
+          kind: req.kind,
+          quantity,
+          price,
           amount,
-          dayOfMonth: req.sipDay as number,
-          installmentsPaid: 1,
-          status: 'ACTIVE',
-        },
-      ]);
-    }
+          time: now,
+          status,
+        };
 
-    return order;
-  }, []);
+        setOrders((prev) => [order, ...prev]);
+
+        if (status === 'EXECUTED' && quantity > 0) {
+          setHoldings((prev) => applyFill(prev, inst.id, req.side, quantity, costPerUnit));
+          setCashflows((prev) => [
+            ...prev,
+            { date: now, amount: req.side === 'BUY' ? -amount : amount },
+          ]);
+        }
+
+        if (req.kind === 'SIP' && req.sipDay) {
+          setSips((prev) => [
+            ...prev,
+            {
+              id: `sip-${now}`,
+              instrumentId: inst.id,
+              amount,
+              dayOfMonth: req.sipDay as number,
+              installmentsPaid: 1,
+              status: 'ACTIVE',
+            },
+          ]);
+        }
+
+        return order;
+      }
+
+      // 2. Live API mode: Map order modes and call backend API
+      const inst =
+        instruments.find((i) => i.id === req.instrumentId) ||
+        INSTRUMENT_MAP[req.instrumentId];
+
+      if (req.kind === 'SIP' && req.side === 'BUY') {
+        const sipRes = await createSip({
+          instrumentId: req.instrumentId,
+          amount: req.amount || 0,
+          dayOfMonth: req.sipDay || 5,
+        });
+
+        // Register investment transaction on Home if first BUY executed
+        if (sipRes.firstOrder) {
+          registerRecentTransaction({
+            txnId: `txn-${sipRes.firstOrder.orderId}`,
+            cardId: 'card-vault',
+            amount: sipRes.amount,
+            category: 'INVESTMENT',
+            paymentRail: 'UPI',
+            txnTime: new Date(),
+            status: 'SUCCESS',
+          });
+        }
+
+        // Refresh InvestScreen summary, holdings, and orders
+        await loadData();
+
+        // Refresh Home's transactions and card summary
+        fetchTransactions().catch(() => {});
+        fetchUserCards().then((cards) => {
+          if (cards && cards.length > 0) {
+            fetchCardSummary(cards[0].cardId).catch(() => {});
+          }
+        }).catch(() => {});
+
+        return {
+          id: sipRes.firstOrder?.orderId || sipRes.sipId,
+          instrumentId: sipRes.instrumentId,
+          side: 'BUY',
+          kind: 'SIP',
+          quantity: sipRes.firstOrder?.quantity ?? 0,
+          price: sipRes.firstOrder?.executedPrice ?? (inst?.price || 0),
+          amount: sipRes.amount,
+          time: Date.now(),
+          status: 'EXECUTED',
+        };
+      }
+
+      // Map existing order modes: Lumpsum -> LUMPSUM, Limit -> LIMIT (send limitPrice), Market -> MARKET
+      let apiKind: 'LUMPSUM' | 'MARKET' | 'LIMIT' = 'LUMPSUM';
+      if (inst?.assetClass === 'stock') {
+        apiKind = req.kind === 'LIMIT' ? 'LIMIT' : 'MARKET';
+      } else {
+        apiKind = 'LUMPSUM';
+      }
+
+      const orderRes = await placeInvestOrder({
+        instrumentId: req.instrumentId,
+        side: req.side,
+        kind: apiKind,
+        quantity: req.quantity,
+        amount: req.amount,
+        limitPrice: req.limitPrice,
+      });
+
+      // Register investment transaction on Home for executed BUY orders
+      if (req.side === 'BUY' && orderRes.status === 'EXECUTED') {
+        registerRecentTransaction({
+          txnId: `txn-${orderRes.orderId}`,
+          cardId: 'card-vault',
+          amount: orderRes.amount,
+          category: 'INVESTMENT',
+          paymentRail: 'UPI',
+          txnTime: new Date(),
+          status: 'SUCCESS',
+        });
+      }
+
+      // Refresh InvestScreen summary, holdings, and orders
+      await loadData();
+
+      // Refresh Home's transactions and card summary
+      fetchTransactions().catch(() => {});
+      fetchUserCards().then((cards) => {
+        if (cards && cards.length > 0) {
+          fetchCardSummary(cards[0].cardId).catch(() => {});
+        }
+      }).catch(() => {});
+
+      return {
+        id: orderRes.orderId,
+        instrumentId: orderRes.instrumentId,
+        side: orderRes.side,
+        kind: orderRes.kind,
+        quantity: orderRes.quantity,
+        price: orderRes.executedPrice ?? orderRes.limitPrice ?? (inst?.price || 0),
+        amount: orderRes.amount,
+        time: new Date(orderRes.createdAt).getTime(),
+        status: orderRes.status === 'CANCELLED' ? 'OPEN' : orderRes.status,
+        gstAmount: orderRes.gstAmount,
+      };
+    },
+    [instruments, loadData]
+  );
 
   // ==========================================
   // Navigation helpers

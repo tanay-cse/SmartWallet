@@ -66,7 +66,7 @@ type TradeSheetProps = {
   holding?: Holding;
   activeSip?: Sip;
   onClose: () => void;
-  onExecute: (req: OrderRequest) => InvestOrder | null;
+  onExecute: (req: OrderRequest) => Promise<InvestOrder | null> | InvestOrder | null;
 };
 
 const STOCK_RANGES: ChartRange[] = ['1D', '1W', '1M', '1Y', 'ALL'];
@@ -110,6 +110,7 @@ export function TradeSheet({
   const [result, setResult] = useState<InvestOrder | null>(null);
   const [pendingReq, setPendingReq] = useState<OrderRequest | null>(null);
   const [openedFromDetail, setOpenedFromDetail] = useState(false);
+  const [serverError, setServerError] = useState<string | null>(null);
 
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const successScale = useRef(new Animated.Value(0)).current;
@@ -118,9 +119,14 @@ export function TradeSheet({
   const isFund = instrument?.assetClass === 'mf';
   const isMetal = instrument?.assetClass === 'gold';
 
+  useEffect(() => {
+    setServerError(null);
+  }, [qtyStr, amountStr, limitStr, side, fundMode, stockKind]);
+
   // Reset whenever a new trade intent arrives
   useEffect(() => {
     if (!intent || !instrument) return;
+    setServerError(null);
     setStep(intent.step);
     setOpenedFromDetail(intent.step === 'detail');
     setSide(intent.side ?? 'BUY');
@@ -216,11 +222,16 @@ export function TradeSheet({
     sipDay: isSipOrder ? sipDay : undefined,
   });
 
-  const runExecute = (req: OrderRequest) => {
+  const runExecute = async (req: OrderRequest) => {
     setStep('processing');
+    setServerError(null);
     if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      const order = onExecute(req);
+    try {
+      const order = await onExecute(req);
+      if (!order) {
+        setStep('order');
+        return;
+      }
       setResult(order);
       setStep('success');
       Animated.spring(successScale, {
@@ -229,7 +240,10 @@ export function TradeSheet({
         tension: 80,
         useNativeDriver: true,
       }).start();
-    }, 1300);
+    } catch (err: any) {
+      setStep('order');
+      setServerError(err?.message || 'Order failed. Please try again.');
+    }
   };
 
   const handleConfirm = () => {
@@ -849,7 +863,7 @@ export function TradeSheet({
             )}
           </View>
 
-          {error && <Text style={styles.errorText}>{error}</Text>}
+          {(serverError || error) && <Text style={styles.errorText}>{serverError || error}</Text>}
         </ScrollView>
 
         <View style={[styles.footerColumn, { paddingBottom: Math.max(insets.bottom, 14) }]}>
@@ -857,10 +871,10 @@ export function TradeSheet({
             style={[
               styles.ctaBtn,
               side === 'SELL' && styles.ctaBtnSell,
-              !!error && styles.ctaBtnDisabled,
+              (!!error || !!serverError) && styles.ctaBtnDisabled,
             ]}
             onPress={handleConfirm}
-            disabled={!!error}
+            disabled={!!error || !!serverError}
             activeOpacity={0.85}
           >
             <Text style={styles.ctaText}>{ctaLabel}</Text>
@@ -905,6 +919,9 @@ export function TradeSheet({
       { label: 'Amount', value: formatINR(result.amount) },
       { label: 'Time', value: formatRelativeDate(result.time) },
     ];
+    if (result.gstAmount && result.gstAmount > 0) {
+      rows.splice(5, 0, { label: 'GST (3%)', value: formatINR(result.gstAmount) });
+    }
 
     return (
       <View style={{ flex: 1 }}>
