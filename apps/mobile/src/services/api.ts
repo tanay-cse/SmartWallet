@@ -8,6 +8,7 @@ import {
 } from '../data/mockInvestData';
 import {
   AssetClass,
+  ChartRange,
   Instrument,
   InvestOrder,
   MarketIndex,
@@ -1161,6 +1162,110 @@ export async function toggleSipStatus(
     status: s.status === 'PAUSED' ? 'PAUSED' : 'ACTIVE',
   };
 }
+
+export interface ChartPoint {
+  t: number;
+  v: number;
+}
+
+/**
+ * Formats a point timestamp for charting labels based on the active range.
+ */
+export function formatPointTimestamp(t: number, range: ChartRange): string {
+  const d = new Date(t);
+  if (isNaN(d.getTime())) return '';
+
+  if (range === '1D') {
+    const h = d.getHours();
+    const m = d.getMinutes();
+    const suffix = h >= 12 ? 'PM' : 'AM';
+    const hh = h % 12 === 0 ? 12 : h % 12;
+    return `${hh}:${m < 10 ? '0' : ''}${m} ${suffix}`;
+  }
+
+  const day = d.getDate();
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const month = months[d.getMonth()];
+
+  if (range === '1W') {
+    const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    return `${days[d.getDay()]}, ${day} ${month}`;
+  }
+
+  if (range === '1M' || range === '3M') {
+    return `${day} ${month}`;
+  }
+
+  return `${month} '${String(d.getFullYear()).slice(2)}`;
+}
+
+/**
+ * Fetches historical portfolio valuation series from backend.
+ * Calls GET /api/portfolio/performance?range=.
+ */
+export async function fetchPortfolioPerformance(
+  range: ChartRange = '1M'
+): Promise<ChartPoint[] | null> {
+  if (isMockInvestEnabled()) return null;
+  try {
+    const token = await ensureAccessToken();
+    const baseUrl = getApiBaseUrl();
+
+    const response = await fetchWithTimeout(
+      `${baseUrl}/portfolio/performance?range=${encodeURIComponent(range)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+      6000
+    );
+
+    if (!response.ok) return null;
+    const data = await response.json();
+    if (!Array.isArray(data)) return null;
+    return data;
+  } catch (err) {
+    console.warn('[API] Could not fetch portfolio performance, falling back to mock:', err);
+    return null;
+  }
+}
+
+/**
+ * Fetches historical price/NAV chart data for a single instrument from backend.
+ * Calls GET /api/portfolio/instruments/:id/chart?range=.
+ */
+export async function fetchInstrumentChart(
+  instrumentId: string,
+  range: ChartRange = '1M'
+): Promise<ChartPoint[] | null> {
+  if (isMockInvestEnabled()) return null;
+  try {
+    const token = await ensureAccessToken();
+    const baseUrl = getApiBaseUrl();
+
+    const response = await fetchWithTimeout(
+      `${baseUrl}/portfolio/instruments/${encodeURIComponent(instrumentId)}/chart?range=${encodeURIComponent(range)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+      6000
+    );
+
+    if (!response.ok) return null;
+    const data = await response.json();
+    if (!Array.isArray(data)) return null;
+    return data;
+  } catch (err) {
+    console.warn(`[API] Could not fetch chart for ${instrumentId}, falling back to mock:`, err);
+    return null;
+  }
+}
+
 
 
 

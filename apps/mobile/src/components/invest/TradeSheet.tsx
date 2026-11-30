@@ -14,6 +14,12 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { PAYMENT_SOURCE } from '../../data/mockInvestData';
+import {
+  ChartPoint,
+  fetchInstrumentChart,
+  formatPointTimestamp,
+  isMockInvestEnabled,
+} from '../../services/api';
 import { Colors } from '../../theme/colors';
 import {
   ChartRange,
@@ -155,11 +161,36 @@ export function TradeSheet({
   }, []);
 
   // ---------- Chart data ----------
-  const series = useMemo(
-    () => (instrument ? buildInstrumentSeries(instrument, price, dayChangePct, range) : []),
-    [instrument, price, dayChangePct, range]
-  );
-  const labels = useMemo(() => buildSeriesLabels(range, series.length), [range, series.length]);
+  const [livePoints, setLivePoints] = useState<ChartPoint[] | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (!instrument?.id || isMockInvestEnabled()) {
+      setLivePoints(null);
+      return;
+    }
+    fetchInstrumentChart(instrument.id, range).then((pts) => {
+      if (active) setLivePoints(pts);
+    });
+    return () => {
+      active = false;
+    };
+  }, [instrument?.id, range]);
+
+  const series = useMemo(() => {
+    if (livePoints && livePoints.length >= 2) {
+      return livePoints.map((p) => p.v);
+    }
+    return instrument ? buildInstrumentSeries(instrument, price, dayChangePct, range) : [];
+  }, [livePoints, instrument, price, dayChangePct, range]);
+
+  const labels = useMemo(() => {
+    if (livePoints && livePoints.length >= 2) {
+      return livePoints.map((p) => formatPointTimestamp(p.t, range));
+    }
+    return buildSeriesLabels(range, series.length);
+  }, [livePoints, range, series.length]);
+
   const prevClose = price / (1 + dayChangePct / 100);
 
   if (!instrument || !intent) {
@@ -373,7 +404,10 @@ export function TradeSheet({
               return (
                 <TouchableOpacity
                   key={r}
-                  onPress={() => setRange(r)}
+                  onPress={() => {
+                    setScrubIdx(null);
+                    setRange(r);
+                  }}
                   style={[styles.rangeChip, active && styles.rangeChipActive]}
                   activeOpacity={0.7}
                 >
