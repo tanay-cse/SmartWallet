@@ -9,17 +9,32 @@ async function main() {
   const transactions = await prisma.transaction.count();
   const holdings = await prisma.portfolioHolding.count();
   const orders = await prisma.tradeOrder.count();
+  const sips = await prisma.sip.count();
+  const instruments = await prisma.instrument.count();
 
   console.log(`- Users: ${users}`);
   console.log(`- Cards: ${cards}`);
   console.log(`- Transactions: ${transactions}`);
   console.log(`- Portfolio Holdings: ${holdings}`);
   console.log(`- Trade Orders: ${orders}`);
+  console.log(`- Sips: ${sips}`);
+  console.log(`- Instruments: ${instruments}`);
 
-  // If instruments table exists after B1, print its count
-  if ('instrument' in prisma) {
-    const instruments = await (prisma as any).instrument.count();
-    console.log(`- Instruments: ${instruments}`);
+  if (instruments > 0) {
+    const sample = await prisma.instrument.findMany({
+      select: {
+        instrumentId: true,
+        name: true,
+        assetClass: true,
+        bucket: true,
+        price: true,
+        provider: true,
+        providerSymbol: true,
+      },
+      orderBy: { assetClass: 'asc' },
+    });
+    console.log('\n📋 Sample Instruments:');
+    console.table(sample);
   }
 }
 
