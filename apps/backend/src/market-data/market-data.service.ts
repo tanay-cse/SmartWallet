@@ -5,6 +5,7 @@ import { QuoteResult } from './market-data.interface';
 import { YahooProvider } from './providers/yahoo.provider';
 import { AmfiProvider } from './providers/amfi.provider';
 import { isMarketOpen, applyRandomWalk } from './market-data.helpers';
+import { matchOpenOrders } from '../portfolio/portfolio.service';
 
 @Injectable()
 export class MarketDataService implements OnModuleInit {
@@ -132,6 +133,9 @@ export class MarketDataService implements OnModuleInit {
         }
       }
       this.logger.log(`Updated ${quotes.length} stock/metal quotes from Yahoo Finance.`);
+      await matchOpenOrders(this.prisma).catch((e) =>
+        this.logger.error(`matchOpenOrders after stock refresh error: ${e.message}`),
+      );
     } catch (err: any) {
       this.logger.error(`executeStocksAndIndicesRefresh error: ${err.message}`, err.stack);
     }
@@ -180,6 +184,9 @@ export class MarketDataService implements OnModuleInit {
         }
       }
       this.logger.log(`Updated ${quotes.length} MF NAVs from AMFI.`);
+      await matchOpenOrders(this.prisma).catch((e) =>
+        this.logger.error(`matchOpenOrders after MF refresh error: ${e.message}`),
+      );
     } catch (err: any) {
       this.logger.error(`executeMfRefresh error: ${err.message}`, err.stack);
     }
@@ -219,6 +226,9 @@ export class MarketDataService implements OnModuleInit {
         this.cache.set(inst.providerSymbol, quote);
         this.cache.set(inst.instrumentId, quote);
       }
+      await matchOpenOrders(this.prisma).catch((e) =>
+        this.logger.error(`matchOpenOrders after mock refresh error: ${e.message}`),
+      );
     } catch (err: any) {
       this.logger.error(`executeMockRefresh error: ${err.message}`, err.stack);
     }

@@ -1,11 +1,22 @@
-import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Post,
+  Param,
+  Query,
+  Body,
+  Request,
+  UseGuards,
+} from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PortfolioService } from './portfolio.service';
 import { PortfolioInstrumentsService } from './portfolio-instruments.service';
 import {
   ChartPoint,
+  CreateOrderDto,
   IndexResponse,
   InstrumentResponse,
+  TradeOrderResponse,
 } from './portfolio.types';
 
 /**
@@ -13,7 +24,7 @@ import {
  * - Instruments catalog with filters and freshness indicators
  * - Market indices with sparklines
  * - Instrument historical chart series
- * - Holdings and trade orders
+ * - Trade order placement and trade history
  */
 @Controller('portfolio')
 @UseGuards(JwtAuthGuard)
@@ -54,5 +65,25 @@ export class PortfolioController {
     @Query('range') range?: string,
   ): Promise<ChartPoint[]> {
     return this.portfolioInstrumentsService.getInstrumentChart(id, range);
+  }
+
+  @Post('orders')
+  async createOrder(
+    @Request() req: { user: { userId: string } },
+    @Body() dto: CreateOrderDto,
+  ): Promise<TradeOrderResponse> {
+    return this.portfolioService.createOrder(req.user.userId, dto);
+  }
+
+  @Get('orders')
+  async getOrders(
+    @Request() req: { user: { userId: string } },
+    @Query('limit') limit?: string,
+    @Query('status') status?: string,
+  ): Promise<TradeOrderResponse[]> {
+    return this.portfolioService.getOrders(req.user.userId, {
+      limit: limit ? parseInt(limit, 10) : undefined,
+      status,
+    });
   }
 }

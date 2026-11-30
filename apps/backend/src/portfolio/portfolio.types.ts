@@ -36,3 +36,36 @@ export interface IndexResponse {
   changePct: number;
   sparkline: number[];
 }
+
+export interface CreateOrderDto {
+  instrumentId: string;
+  side: 'BUY' | 'SELL';
+  kind: 'LUMPSUM' | 'MARKET' | 'LIMIT';
+  quantity?: number;
+  amount?: number;
+  limitPrice?: number;
+  cardId?: string;
+}
+
+export interface TradeOrderResponse {
+  orderId: string;
+  userId: string;
+  instrumentId: string;
+  instrumentName?: string;
+  symbol?: string;
+  side: string;
+  kind: string;
+  quantity: number;
+  price: number;
+  limitPrice: number | null;
+  amount: number;
+  status: string;
+  createdAt: Date;
+  gstAmount?: number;
+  simulated: true;
+}
+
+export interface OrderFilterDto {
+  limit?: number;
+  status?: string;
+}

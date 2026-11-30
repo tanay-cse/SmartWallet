@@ -2,6 +2,7 @@ import {
   Injectable,
   ConflictException,
   UnauthorizedException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
@@ -77,6 +78,22 @@ export class AuthService {
       throw new UnauthorizedException('User no longer exists');
     }
     return this.issueTokens(user.userId, user.email);
+  }
+
+  async devVerifyKyc(userId: string) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new ForbiddenException('Dev endpoints disabled in production');
+    }
+    const updated = await this.prisma.user.update({
+      where: { userId },
+      data: { kycStatus: 'verified' },
+      select: { userId: true, email: true, name: true, kycStatus: true },
+    });
+    return {
+      success: true,
+      message: 'KYC status updated to verified',
+      user: updated,
+    };
   }
 
   private async issueTokens(userId: string, email: string) {
