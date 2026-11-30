@@ -58,6 +58,20 @@ export async function matchOpenOrders(
             return;
           }
 
+          // Atomically acquire OPEN -> EXECUTED transition
+          const updateRes = await tx.tradeOrder.updateMany({
+            where: { orderId: order.orderId, status: 'OPEN' },
+            data: {
+              status: 'EXECUTED',
+              price: currentPrice,
+            },
+          });
+
+          if (updateRes.count !== 1) {
+            // Another concurrent runner already claimed or executed this order
+            return;
+          }
+
           // Create investment transaction
           await tx.transaction.create({
             data: {
@@ -104,6 +118,8 @@ export async function matchOpenOrders(
               },
             });
           }
+
+          executedCount++;
         } else if (order.side === 'SELL') {
           const holding = await tx.portfolioHolding.findUnique({
             where: {
@@ -114,10 +130,31 @@ export async function matchOpenOrders(
             },
           });
 
+          // Re-check holding quantity at execution time
           if (!holding || holding.quantity < order.quantity) {
             logger.warn(
-              `Cannot execute limit SELL order ${order.orderId}: insufficient holdings`,
+              `Cannot execute limit SELL order ${order.orderId}: insufficient holdings (${
+                holding ? holding.quantity : 0
+              } < ${order.quantity}). Cancelling order.`,
             );
+            // Cancel order if holding is now insufficient
+            await tx.tradeOrder.updateMany({
+              where: { orderId: order.orderId, status: 'OPEN' },
+              data: { status: 'CANCELLED' },
+            });
+            return;
+          }
+
+          // Atomically acquire OPEN -> EXECUTED transition
+          const updateRes = await tx.tradeOrder.updateMany({
+            where: { orderId: order.orderId, status: 'OPEN' },
+            data: {
+              status: 'EXECUTED',
+              price: currentPrice,
+            },
+          });
+
+          if (updateRes.count !== 1) {
             return;
           }
 
@@ -134,17 +171,9 @@ export async function matchOpenOrders(
               },
             });
           }
+
+          executedCount++;
         }
-
-        await tx.tradeOrder.update({
-          where: { orderId: order.orderId },
-          data: {
-            status: 'EXECUTED',
-            price: currentPrice,
-          },
-        });
-
-        executedCount++;
       });
     } catch (err: any) {
       logger.error(

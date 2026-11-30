@@ -31,6 +31,7 @@ describe('PortfolioOrders - Unit Tests (B4)', () => {
         create: jest.fn(),
         findMany: jest.fn(),
         update: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       transaction: {
         create: jest.fn(),
@@ -359,14 +360,15 @@ describe('PortfolioOrders - Unit Tests (B4)', () => {
       };
 
       mockPrisma.tradeOrder.findMany.mockResolvedValue([openOrder]);
+      mockPrisma.tradeOrder.updateMany.mockResolvedValue({ count: 1 });
       mockPrisma.portfolioHolding.findUnique.mockResolvedValue(null);
 
       const matchedCount = await matchOpenOrders(mockPrisma as PrismaService);
 
       expect(matchedCount).toBe(1);
-      // Order status updated to EXECUTED with current price
-      expect(mockPrisma.tradeOrder.update).toHaveBeenCalledWith({
-        where: { orderId: 'ord-limit-1' },
+      // Order status updated conditionally to EXECUTED with current price via updateMany
+      expect(mockPrisma.tradeOrder.updateMany).toHaveBeenCalledWith({
+        where: { orderId: 'ord-limit-1', status: 'OPEN' },
         data: {
           status: 'EXECUTED',
           price: 3450,
@@ -394,6 +396,92 @@ describe('PortfolioOrders - Unit Tests (B4)', () => {
           txnTime: expect.any(Date),
         },
       });
+    });
+
+    it('executes exactly once when matchOpenOrders runs twice concurrently', async () => {
+      const openOrder = {
+        orderId: 'ord-concurrent-1',
+        userId: 'u1',
+        instrumentId: 'TCS',
+        side: 'BUY',
+        kind: 'LIMIT',
+        quantity: 1,
+        amount: 3500,
+        limitPrice: 3500,
+        status: 'OPEN',
+        instrument: {
+          instrumentId: 'TCS',
+          price: 3400,
+        },
+      };
+
+      mockPrisma.tradeOrder.findMany.mockResolvedValue([openOrder]);
+      mockPrisma.portfolioHolding.findUnique.mockResolvedValue(null);
+
+      // Simulate atomic row lock / condition: first call returns count=1, second returns count=0
+      let callCount = 0;
+      mockPrisma.tradeOrder.updateMany.mockImplementation(() => {
+        callCount++;
+        return Promise.resolve({ count: callCount === 1 ? 1 : 0 });
+      });
+
+      // Run both concurrently
+      const [res1, res2] = await Promise.all([
+        matchOpenOrders(mockPrisma as PrismaService),
+        matchOpenOrders(mockPrisma as PrismaService),
+      ]);
+
+      // Total executed across both runs is exactly 1
+      expect(res1 + res2).toBe(1);
+
+      // Funding transaction was created exactly once
+      expect(mockPrisma.transaction.create).toHaveBeenCalledTimes(1);
+
+      // Holding was created exactly once
+      expect(mockPrisma.portfolioHolding.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('cancels OPEN SELL order if user holding is insufficient at execution time', async () => {
+      const openSellOrder = {
+        orderId: 'ord-sell-insufficient',
+        userId: 'u1',
+        instrumentId: 'TCS',
+        side: 'SELL',
+        kind: 'LIMIT',
+        quantity: 5,
+        amount: 18000,
+        limitPrice: 3600,
+        status: 'OPEN',
+        instrument: {
+          instrumentId: 'TCS',
+          price: 3700, // Price condition met (>= 3600)
+        },
+      };
+
+      mockPrisma.tradeOrder.findMany.mockResolvedValue([openSellOrder]);
+      // But user has sold or transferred holdings in the meantime (only 2 left)
+      mockPrisma.portfolioHolding.findUnique.mockResolvedValue({
+        holdingId: 'h-1',
+        userId: 'u1',
+        instrumentId: 'TCS',
+        quantity: 2,
+        avgPrice: 3200,
+      });
+
+      const matchedCount = await matchOpenOrders(mockPrisma as PrismaService);
+
+      // Should not be executed
+      expect(matchedCount).toBe(0);
+
+      // Should cancel the order
+      expect(mockPrisma.tradeOrder.updateMany).toHaveBeenCalledWith({
+        where: { orderId: 'ord-sell-insufficient', status: 'OPEN' },
+        data: { status: 'CANCELLED' },
+      });
+
+      // Holding should NOT be deleted or reduced
+      expect(mockPrisma.portfolioHolding.delete).not.toHaveBeenCalled();
+      expect(mockPrisma.portfolioHolding.update).not.toHaveBeenCalled();
     });
   });
 });
