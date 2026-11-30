@@ -5,18 +5,43 @@ import {
   NotFoundException,
   Logger,
 } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   BucketAllocation,
   CreateOrderDto,
+  CreateSipDto,
   InstrumentResponse,
   OrderFilterDto,
   PortfolioHoldingResponse,
   PortfolioSummaryResponse,
+  SipResponse,
   TradeOrderResponse,
+  UpdateSipStatusDto,
 } from './portfolio.types';
 import { isInstrumentStale } from './portfolio-instruments.service';
 import { xirr, CashFlow } from './xirr.util';
+
+export function getIstDayAndMonth(
+  date: Date = new Date(),
+): { day: number; month: number; year: number } {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+  });
+  const parts = formatter.formatToParts(date);
+  let day = 1;
+  let month = 1;
+  let year = 2026;
+  for (const p of parts) {
+    if (p.type === 'day') day = parseInt(p.value, 10);
+    if (p.type === 'month') month = parseInt(p.value, 10);
+    if (p.type === 'year') year = parseInt(p.value, 10);
+  }
+  return { day, month, year };
+}
 
 /**
  * Executes OPEN limit orders whose price condition is now met.
@@ -716,5 +741,262 @@ export class PortfolioService {
       asOf: oldestLastUpdated,
       stale: isAnyStale,
     };
+  }
+
+  /**
+   * Retrieves all SIP mandates for a user joined with instrument details.
+   */
+  async getSips(userId: string): Promise<SipResponse[]> {
+    const sips = await this.prisma.sip.findMany({
+      where: { userId },
+      orderBy: { createdAt: 'desc' },
+      include: {
+        instrument: {
+          select: { name: true, symbol: true },
+        },
+      },
+    });
+
+    return sips.map((s) => ({
+      sipId: s.sipId,
+      userId: s.userId,
+      instrumentId: s.instrumentId,
+      instrumentName: s.instrument?.name || s.instrumentId,
+      symbol: s.instrument?.symbol,
+      amount: s.amount,
+      dayOfMonth: s.dayOfMonth,
+      installmentsPaid: s.installmentsPaid,
+      lastExecutedAt: s.lastExecutedAt,
+      status: s.status,
+      createdAt: s.createdAt,
+    }));
+  }
+
+  /**
+   * Creates a new SIP mandate for a mutual fund, immediately placing the first instalment.
+   */
+  async createSip(userId: string, dto: CreateSipDto): Promise<SipResponse> {
+    if (
+      dto.dayOfMonth === undefined ||
+      dto.dayOfMonth === null ||
+      !Number.isInteger(dto.dayOfMonth) ||
+      dto.dayOfMonth < 1 ||
+      dto.dayOfMonth > 28
+    ) {
+      throw new BadRequestException(
+        'dayOfMonth must be an integer between 1 and 28',
+      );
+    }
+
+    if (
+      dto.amount === undefined ||
+      dto.amount === null ||
+      typeof dto.amount !== 'number' ||
+      dto.amount <= 0
+    ) {
+      throw new BadRequestException('amount must be greater than 0');
+    }
+
+    if (!dto.instrumentId) {
+      throw new BadRequestException('instrumentId is required');
+    }
+
+    const inst = await this.prisma.instrument.findUnique({
+      where: { instrumentId: dto.instrumentId },
+    });
+
+    if (!inst || !inst.isActive) {
+      throw new NotFoundException(
+        `Instrument '${dto.instrumentId}' not found or is inactive`,
+      );
+    }
+
+    if (inst.assetClass !== 'mf') {
+      throw new BadRequestException('SIPs are only supported for mutual funds');
+    }
+
+    if (inst.minInvest && dto.amount < inst.minInvest) {
+      throw new BadRequestException(
+        `Minimum SIP investment amount is ₹${inst.minInvest}`,
+      );
+    }
+
+    // 1. Immediately place first instalment through same order logic as B4 (LUMPSUM BUY)
+    await this.createOrder(userId, {
+      instrumentId: dto.instrumentId,
+      side: 'BUY',
+      kind: 'LUMPSUM',
+      amount: dto.amount,
+      cardId: dto.cardId,
+    });
+
+    // 2. Set installmentsPaid to 1 and lastExecutedAt to now
+    const now = new Date();
+    const sip = await this.prisma.sip.create({
+      data: {
+        userId,
+        instrumentId: inst.instrumentId,
+        amount: dto.amount,
+        dayOfMonth: dto.dayOfMonth,
+        installmentsPaid: 1,
+        lastExecutedAt: now,
+        status: 'ACTIVE',
+      },
+      include: {
+        instrument: {
+          select: { name: true, symbol: true },
+        },
+      },
+    });
+
+    return {
+      sipId: sip.sipId,
+      userId: sip.userId,
+      instrumentId: sip.instrumentId,
+      instrumentName: sip.instrument?.name || sip.instrumentId,
+      symbol: sip.instrument?.symbol,
+      amount: sip.amount,
+      dayOfMonth: sip.dayOfMonth,
+      installmentsPaid: sip.installmentsPaid,
+      lastExecutedAt: sip.lastExecutedAt,
+      status: sip.status,
+      createdAt: sip.createdAt,
+    };
+  }
+
+  /**
+   * Updates status of a SIP mandate ("ACTIVE" | "PAUSED" | "CANCELLED").
+   * Only the owner may change it.
+   */
+  async updateSipStatus(
+    userId: string,
+    sipId: string,
+    status: 'ACTIVE' | 'PAUSED' | 'CANCELLED',
+  ): Promise<SipResponse> {
+    const validStatuses = ['ACTIVE', 'PAUSED', 'CANCELLED'];
+    if (!status || !validStatuses.includes(status)) {
+      throw new BadRequestException(
+        "status must be 'ACTIVE', 'PAUSED', or 'CANCELLED'",
+      );
+    }
+
+    const sip = await this.prisma.sip.findUnique({
+      where: { sipId },
+      include: {
+        instrument: {
+          select: { name: true, symbol: true },
+        },
+      },
+    });
+
+    if (!sip) {
+      throw new NotFoundException(`SIP with id '${sipId}' not found`);
+    }
+
+    if (sip.userId !== userId) {
+      throw new ForbiddenException(
+        'Only the owner may change the status of this SIP mandate',
+      );
+    }
+
+    const updated = await this.prisma.sip.update({
+      where: { sipId },
+      data: { status },
+      include: {
+        instrument: {
+          select: { name: true, symbol: true },
+        },
+      },
+    });
+
+    return {
+      sipId: updated.sipId,
+      userId: updated.userId,
+      instrumentId: updated.instrumentId,
+      instrumentName: updated.instrument?.name || updated.instrumentId,
+      symbol: updated.instrument?.symbol,
+      amount: updated.amount,
+      dayOfMonth: updated.dayOfMonth,
+      installmentsPaid: updated.installmentsPaid,
+      lastExecutedAt: updated.lastExecutedAt,
+      status: updated.status,
+      createdAt: updated.createdAt,
+    };
+  }
+
+  /**
+   * Finds ACTIVE SIPs due on targetDate (default today IST), skips those already executed
+   * this month, places BUY orders, increments installmentsPaid, and updates lastExecutedAt.
+   * Completely idempotent: running twice in a day executes exactly once.
+   */
+  async executeDueSips(
+    targetDate = new Date(),
+  ): Promise<{ processed: number; executed: number; skipped: number }> {
+    const { day: currentDay, month: currentMonth, year: currentYear } =
+      getIstDayAndMonth(targetDate);
+
+    const dueSips = await this.prisma.sip.findMany({
+      where: {
+        status: 'ACTIVE',
+        dayOfMonth: currentDay,
+      },
+      include: {
+        instrument: true,
+      },
+    });
+
+    let executed = 0;
+    let skipped = 0;
+
+    for (const sip of dueSips) {
+      // Idempotency: skip if already executed this month
+      if (sip.lastExecutedAt) {
+        const lastExec = getIstDayAndMonth(new Date(sip.lastExecutedAt));
+        if (lastExec.month === currentMonth && lastExec.year === currentYear) {
+          skipped++;
+          continue;
+        }
+      }
+
+      try {
+        // Place BUY order
+        await this.createOrder(sip.userId, {
+          instrumentId: sip.instrumentId,
+          side: 'BUY',
+          kind: 'LUMPSUM',
+          amount: sip.amount,
+        });
+
+        // Increment installmentsPaid and set lastExecutedAt
+        await this.prisma.sip.update({
+          where: { sipId: sip.sipId },
+          data: {
+            installmentsPaid: { increment: 1 },
+            lastExecutedAt: targetDate,
+          },
+        });
+
+        executed++;
+      } catch (err: any) {
+        this.logger.error(
+          `Failed to execute due SIP ${sip.sipId}: ${err.message}`,
+        );
+        skipped++;
+      }
+    }
+
+    return { processed: dueSips.length, executed, skipped };
+  }
+
+  /**
+   * Daily Cron at 09:30 IST to execute due SIP mandates.
+   */
+  @Cron('0 30 9 * * *', { timeZone: 'Asia/Kolkata' })
+  async handleDailySipCron() {
+    this.logger.log('Running daily 09:30 IST SIP execution job...');
+    const res = await this.executeDueSips();
+    this.logger.log(
+      `Daily SIP job completed: ${res.executed} executed, ${res.skipped} skipped out of ${res.processed} due.`,
+    );
   }
 }

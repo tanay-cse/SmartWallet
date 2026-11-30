@@ -2,11 +2,13 @@ import {
   Controller,
   Get,
   Post,
+  Patch,
   Param,
   Query,
   Body,
   Request,
   UseGuards,
+  ForbiddenException,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PortfolioService } from './portfolio.service';
@@ -14,11 +16,14 @@ import { PortfolioInstrumentsService } from './portfolio-instruments.service';
 import {
   ChartPoint,
   CreateOrderDto,
+  CreateSipDto,
   IndexResponse,
   InstrumentResponse,
   PortfolioHoldingResponse,
   PortfolioSummaryResponse,
+  SipResponse,
   TradeOrderResponse,
+  UpdateSipStatusDto,
 } from './portfolio.types';
 
 /**
@@ -101,5 +106,41 @@ export class PortfolioController {
     @Request() req: { user: { userId: string } },
   ): Promise<PortfolioSummaryResponse> {
     return this.portfolioService.getSummary(req.user.userId);
+  }
+
+  @Get('sips')
+  async getSips(
+    @Request() req: { user: { userId: string } },
+  ): Promise<SipResponse[]> {
+    return this.portfolioService.getSips(req.user.userId);
+  }
+
+  @Post('sips')
+  async createSip(
+    @Request() req: { user: { userId: string } },
+    @Body() dto: CreateSipDto,
+  ): Promise<SipResponse> {
+    return this.portfolioService.createSip(req.user.userId, dto);
+  }
+
+  @Patch('sips/:id/status')
+  async updateSipStatus(
+    @Request() req: { user: { userId: string } },
+    @Param('id') id: string,
+    @Body() dto: UpdateSipStatusDto,
+  ): Promise<SipResponse> {
+    return this.portfolioService.updateSipStatus(
+      req.user.userId,
+      id,
+      dto.status,
+    );
+  }
+
+  @Post('sips/run-due')
+  async runDueSips() {
+    if (process.env.NODE_ENV === 'production') {
+      throw new ForbiddenException('Dev endpoints disabled in production');
+    }
+    return this.portfolioService.executeDueSips();
   }
 }

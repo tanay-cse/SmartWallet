@@ -109,3 +109,28 @@ export interface PortfolioSummaryResponse {
   asOf: Date | null;
   stale: boolean;
 }
+
+export interface CreateSipDto {
+  instrumentId: string;
+  amount: number;
+  dayOfMonth: number;
+  cardId?: string;
+}
+
+export interface UpdateSipStatusDto {
+  status: 'ACTIVE' | 'PAUSED' | 'CANCELLED';
+}
+
+export interface SipResponse {
+  sipId: string;
+  userId: string;
+  instrumentId: string;
+  instrumentName?: string;
+  symbol?: string;
+  amount: number;
+  dayOfMonth: number;
+  installmentsPaid: number;
+  lastExecutedAt: Date | null;
+  status: string;
+  createdAt: Date;
+}
