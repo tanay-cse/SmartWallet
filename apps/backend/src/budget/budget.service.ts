@@ -5,9 +5,82 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
+export interface BudgetSurplusResponse {
+  income: number;
+  expenses: number;
+  surplus: number;
+  savingsRate: number;
+}
+
 @Injectable()
 export class BudgetService {
   constructor(private readonly prisma: PrismaService) {}
+
+  /**
+   * Calculates monthly income, expenses, surplus, and savings rate.
+   * Computed from transactions (expenses) and income entries for the current month.
+   */
+  async getSurplus(
+    userId: string,
+    monthStr?: string,
+  ): Promise<BudgetSurplusResponse> {
+    const now = new Date();
+    const targetMonth =
+      monthStr ||
+      `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+
+    const [yearStr, mStr] = targetMonth.split('-');
+    const year = parseInt(yearStr, 10);
+    const month = parseInt(mStr, 10);
+
+    const startDate = new Date(Date.UTC(year, month - 1, 1, 0, 0, 0, 0));
+    const endDate = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999));
+
+    const transactions = await this.prisma.transaction.findMany({
+      where: {
+        card: { userId },
+        txnTime: {
+          gte: startDate,
+          lte: endDate,
+        },
+        status: { not: 'FAILED' },
+      },
+    });
+
+    let income = 0;
+    let expenses = 0;
+
+    const incomeCategories = new Set([
+      'income',
+      'salary',
+      'freelance',
+      'dividend',
+      'interest',
+      'deposit',
+    ]);
+
+    for (const txn of transactions) {
+      const cat = (txn.category || '').toLowerCase().trim();
+      if (incomeCategories.has(cat) || txn.amount < 0) {
+        income += Math.abs(txn.amount);
+      } else {
+        expenses += txn.amount;
+      }
+    }
+
+    income = Math.round(income * 100) / 100;
+    expenses = Math.round(expenses * 100) / 100;
+    const surplus = Math.round((income - expenses) * 100) / 100;
+    const savingsRate =
+      income > 0 ? Math.round(((income - expenses) / income) * 1000) / 10 : 0;
+
+    return {
+      income,
+      expenses,
+      surplus,
+      savingsRate,
+    };
+  }
 
   // Create a monthly budget
   async createBudget(

@@ -9,13 +9,22 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
-import { AuthGuard } from '@nestjs/passport';
-import { BudgetService } from './budget.service';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { BudgetService, BudgetSurplusResponse } from './budget.service';
 
-@UseGuards(AuthGuard('jwt'))
+@UseGuards(JwtAuthGuard)
 @Controller('budget')
 export class BudgetController {
   constructor(private readonly budgetService: BudgetService) {}
+
+  // GET /budget/surplus (full path /api/budget/surplus)
+  @Get('surplus')
+  getSurplus(
+    @Req() req: { user: { userId: string; email?: string } },
+    @Query('month') month?: string,
+  ): Promise<BudgetSurplusResponse> {
+    return this.budgetService.getSurplus(req.user.userId, month);
+  }
 
   // POST /budget
   @Post()
