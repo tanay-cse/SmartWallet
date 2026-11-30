@@ -1,9 +1,58 @@
-import { Controller } from '@nestjs/common';
+import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PortfolioService } from './portfolio.service';
+import { PortfolioInstrumentsService } from './portfolio-instruments.service';
+import {
+  ChartPoint,
+  IndexResponse,
+  InstrumentResponse,
+} from './portfolio.types';
 
-/** Handles /portfolio routes — holdings, buy/sell orders */
+/**
+ * Handles /api/portfolio routes:
+ * - Instruments catalog with filters and freshness indicators
+ * - Market indices with sparklines
+ * - Instrument historical chart series
+ * - Holdings and trade orders
+ */
 @Controller('portfolio')
+@UseGuards(JwtAuthGuard)
 export class PortfolioController {
-  constructor(private readonly portfolioService: PortfolioService) {}
-  // Routes will be added in the portfolio implementation task
+  constructor(
+    private readonly portfolioService: PortfolioService,
+    private readonly portfolioInstrumentsService: PortfolioInstrumentsService,
+  ) {}
+
+  @Get('instruments')
+  async getInstruments(
+    @Query('class') assetClass?: string,
+    @Query('q') q?: string,
+    @Query('sort') sort?: 'gainers' | 'losers',
+    @Query('limit') limit?: string,
+  ): Promise<InstrumentResponse[]> {
+    return this.portfolioInstrumentsService.getInstruments({
+      assetClass,
+      q,
+      sort,
+      limit: limit ? parseInt(limit, 10) : undefined,
+    });
+  }
+
+  @Get('indices')
+  async getIndices(): Promise<IndexResponse[]> {
+    return this.portfolioInstrumentsService.getIndices();
+  }
+
+  @Get('instruments/:id')
+  async getInstrumentById(@Param('id') id: string): Promise<InstrumentResponse> {
+    return this.portfolioInstrumentsService.getInstrumentById(id);
+  }
+
+  @Get('instruments/:id/chart')
+  async getInstrumentChart(
+    @Param('id') id: string,
+    @Query('range') range?: string,
+  ): Promise<ChartPoint[]> {
+    return this.portfolioInstrumentsService.getInstrumentChart(id, range);
+  }
 }
