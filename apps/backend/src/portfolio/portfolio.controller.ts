@@ -61,6 +61,17 @@ export class PortfolioController {
     return this.portfolioInstrumentsService.getIndices();
   }
 
+  @Get('performance')
+  async getPerformance(
+    @Request() req: { user: { userId: string } },
+    @Query('range') range?: string,
+  ): Promise<ChartPoint[]> {
+    return this.portfolioInstrumentsService.getPortfolioPerformance(
+      req.user.userId,
+      range,
+    );
+  }
+
   @Get('instruments/:id')
   async getInstrumentById(@Param('id') id: string): Promise<InstrumentResponse> {
     return this.portfolioInstrumentsService.getInstrumentById(id);

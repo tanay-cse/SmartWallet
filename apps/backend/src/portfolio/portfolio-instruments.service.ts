@@ -131,6 +131,67 @@ export function downsamplePoints<T extends { t: number; v: number }>(
   return result;
 }
 
+export interface ExecutedOrderSummary {
+  instrumentId: string;
+  side: string;
+  quantity: number;
+  createdAt: Date | string | number;
+}
+
+/**
+ * Reconstructs the exact quantity held of each instrument at timestamp t
+ * from the historical executed orders up to time t.
+ */
+export function reconstructQuantitiesAtTime(
+  orders: ExecutedOrderSummary[],
+  t: number,
+): Map<string, number> {
+  const holdings = new Map<string, number>();
+
+  for (const order of orders) {
+    const orderTime = new Date(order.createdAt).getTime();
+    if (orderTime > t) {
+      continue;
+    }
+
+    const currentQty = holdings.get(order.instrumentId) || 0;
+    const side = (order.side || '').toUpperCase();
+    if (side === 'BUY') {
+      holdings.set(order.instrumentId, currentQty + order.quantity);
+    } else if (side === 'SELL') {
+      const remaining = currentQty - order.quantity;
+      holdings.set(order.instrumentId, Math.max(0, remaining));
+    }
+  }
+
+  return holdings;
+}
+
+/**
+ * Binary search for asset price at time t with step-wise forward fill.
+ */
+export function getPriceAtTime(points: ChartPoint[], t: number): number {
+  if (!points || points.length === 0) return 0;
+  if (t <= points[0].t) return points[0].v;
+  if (t >= points[points.length - 1].t) return points[points.length - 1].v;
+
+  let low = 0;
+  let high = points.length - 1;
+  let bestIdx = 0;
+
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (points[mid].t <= t) {
+      bestIdx = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+
+  return points[bestIdx].v;
+}
+
 export function isInstrumentStale(
   inst: { assetClass: string; lastUpdated: Date | null },
   now = new Date(),
@@ -483,5 +544,99 @@ export class PortfolioInstrumentsService {
     // Reverse to chronological order (oldest -> newest)
     validPoints.reverse();
     return validPoints;
+  }
+
+  /**
+   * Generates historical portfolio valuation over time for the specified range.
+   * For each time point, sums quantity held at that time × historical price,
+   * where quantity at time t is rebuilt from executed orders up to t.
+   * Downsamples to at most 200 points.
+   */
+  async getPortfolioPerformance(
+    userId: string,
+    rangeStr = '1M',
+  ): Promise<ChartPoint[]> {
+    const orders = await this.prisma.tradeOrder.findMany({
+      where: {
+        userId,
+        status: 'EXECUTED',
+      },
+      orderBy: { createdAt: 'asc' },
+      select: {
+        instrumentId: true,
+        side: true,
+        quantity: true,
+        createdAt: true,
+      },
+    });
+
+    // If the user has no orders return an empty array
+    if (!orders || orders.length === 0) {
+      return [];
+    }
+
+    const config = getChartRangeConfig(rangeStr);
+    const now = Date.now();
+    const windowStart = now - config.spanMs;
+
+    // Fetch chart data for each unique instrument traded (reusing B3 cached charts)
+    const uniqueInstrumentIds = Array.from(
+      new Set(orders.map((o) => o.instrumentId)),
+    );
+
+    const chartMap = new Map<string, ChartPoint[]>();
+    for (const instId of uniqueInstrumentIds) {
+      const chartPoints = await this.getInstrumentChart(instId, config.range);
+      chartMap.set(instId, chartPoints);
+    }
+
+    // Assemble timeline points within range window
+    const timestampSet = new Set<number>();
+
+    // Include points from instrument charts that fall in [windowStart, now]
+    for (const pts of chartMap.values()) {
+      for (const p of pts) {
+        if (p.t >= windowStart && p.t <= now) {
+          timestampSet.add(p.t);
+        }
+      }
+    }
+
+    // Also include order execution timestamps within window for exact step-up transitions
+    for (const o of orders) {
+      const t = new Date(o.createdAt).getTime();
+      if (t >= windowStart && t <= now) {
+        if (t - 1 >= windowStart) {
+          timestampSet.add(t - 1);
+        }
+        timestampSet.add(t);
+      }
+    }
+
+    timestampSet.add(windowStart);
+    timestampSet.add(now);
+
+    const timeline = Array.from(timestampSet).sort((a, b) => a - b);
+    const series: ChartPoint[] = [];
+
+    for (const t of timeline) {
+      const holdings = reconstructQuantitiesAtTime(orders, t);
+      let totalVal = 0;
+
+      for (const [instId, qty] of holdings.entries()) {
+        if (qty > 0) {
+          const pts = chartMap.get(instId) || [];
+          const price = getPriceAtTime(pts, t);
+          totalVal += qty * price;
+        }
+      }
+
+      series.push({
+        t,
+        v: Math.round(totalVal * 100) / 100,
+      });
+    }
+
+    return downsamplePoints(series, 200);
   }
 }
