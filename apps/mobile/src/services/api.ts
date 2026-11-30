@@ -1,4 +1,17 @@
 import { NativeModules, Platform } from 'react-native';
+import {
+  INSTRUMENTS,
+  INSTRUMENT_MAP,
+  MARKET_INDICES,
+  buildInitialOrders,
+} from '../data/mockInvestData';
+import {
+  AssetClass,
+  Instrument,
+  InvestOrder,
+  MarketIndex,
+  RiskLevel,
+} from '../types/invest';
 
 export interface InitiateUpiPaymentInput {
   cardId: string;
@@ -80,8 +93,8 @@ export function getApiBaseUrl(): string {
     // ignore
   }
 
-  // Physical Android devices running Expo Go reach the dev machine via current LAN IP (172.16.212.96)
-  return Platform.OS === 'android' ? 'http://172.16.212.96:3000/api' : 'http://localhost:3000/api';
+  // Physical Android devices running Expo Go reach the dev machine via current LAN IP (172.16.73.175)
+  return Platform.OS === 'android' ? 'http://172.16.73.175:3000/api' : 'http://localhost:3000/api';
 }
 
 /**
@@ -600,4 +613,335 @@ async function computeRecommendationFallback(
 
   return ranked.sort((a, b) => b.score - a.score);
 }
+
+// ==========================================
+// PORTFOLIO & INVEST API WRAPPERS
+// ==========================================
+
+export function isMockInvestEnabled(): boolean {
+  return (
+    process.env.EXPO_PUBLIC_USE_MOCK_INVEST === 'true' ||
+    process.env.EXPO_PUBLIC_USE_MOCK_INVEST === '1'
+  );
+}
+
+export interface PortfolioSummary {
+  currentValue: number;
+  invested: number;
+  pnl: number;
+  pnlPct: number;
+  dayChange: number;
+  xirr: number | null;
+  allocation: {
+    EQUITY: { value: number; pct: number };
+    DEBT: { value: number; pct: number };
+    COMMODITY: { value: number; pct: number };
+  };
+  asOf: string | null;
+  stale: boolean;
+}
+
+export interface BackendHoldingItem {
+  holdingId: string;
+  instrumentId: string;
+  quantity: number;
+  avgPrice: number;
+  currentPrice: number;
+  currentValue: number;
+  invested: number;
+  pnl: number;
+  pnlPct: number;
+  dayChange: number;
+  instrument: {
+    instrumentId: string;
+    symbol: string;
+    name: string;
+    assetClass: string;
+    category: string;
+    bucket: string;
+    price: number;
+    prevClose: number;
+    dayChangePct: number;
+    unit: string;
+    about?: string | null;
+    riskLevel?: string | null;
+    minInvest?: number | null;
+    lastUpdated?: string | null;
+    stale?: boolean;
+  };
+}
+
+export function mapBackendInstrument(backendInst: any): Instrument {
+  const base = INSTRUMENT_MAP[backendInst.id || backendInst.instrumentId] || {
+    id: backendInst.id || backendInst.instrumentId,
+    symbol: backendInst.symbol || '',
+    name: backendInst.name || '',
+    assetClass: (backendInst.assetClass as AssetClass) || 'stock',
+    category: backendInst.category || 'General',
+    price: backendInst.price ?? 0,
+    dayChangePct: backendInst.dayChangePct ?? 0,
+    logoText: (backendInst.symbol || backendInst.name || 'SW').slice(0, 4).toUpperCase(),
+    logoColor: '#065F46',
+    seed: 42,
+    unit: (backendInst.unit as any) || 'share',
+    about: backendInst.about || '',
+    stats: [],
+  };
+
+  return {
+    ...base,
+    id: backendInst.id || backendInst.instrumentId || base.id,
+    price: typeof backendInst.price === 'number' ? backendInst.price : base.price,
+    dayChangePct:
+      typeof backendInst.dayChangePct === 'number' ? backendInst.dayChangePct : base.dayChangePct,
+    category: backendInst.category || base.category,
+    name: backendInst.name || base.name,
+    symbol: backendInst.symbol || base.symbol,
+    assetClass: (backendInst.assetClass as AssetClass) || base.assetClass,
+    unit: (backendInst.unit as any) || base.unit,
+    about: backendInst.about || base.about,
+    risk: (backendInst.riskLevel as RiskLevel) || base.risk,
+    minInvest: typeof backendInst.minInvest === 'number' ? backendInst.minInvest : base.minInvest,
+  };
+}
+
+/**
+ * Fetches portfolio summary (current value, invested, pnl, dayChange, xirr, allocation).
+ * Calls GET /api/portfolio/summary.
+ */
+export async function fetchPortfolioSummary(): Promise<PortfolioSummary | null> {
+  if (isMockInvestEnabled()) return null;
+  try {
+    const token = await ensureAccessToken();
+    const baseUrl = getApiBaseUrl();
+
+    const response = await fetchWithTimeout(
+      `${baseUrl}/portfolio/summary`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+      5000
+    );
+
+    if (!response.ok) return null;
+    return await response.json();
+  } catch (err) {
+    console.warn('[API] Could not fetch portfolio summary, falling back to mock:', err);
+    return null;
+  }
+}
+
+/**
+ * Fetches current user portfolio holdings from backend.
+ * Calls GET /api/portfolio/holdings.
+ */
+export async function fetchHoldings(): Promise<BackendHoldingItem[]> {
+  if (isMockInvestEnabled()) return [];
+  try {
+    const token = await ensureAccessToken();
+    const baseUrl = getApiBaseUrl();
+
+    const response = await fetchWithTimeout(
+      `${baseUrl}/portfolio/holdings`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+      5000
+    );
+
+    if (!response.ok) return [];
+    return await response.json();
+  } catch (err) {
+    console.warn('[API] Could not fetch portfolio holdings, falling back to mock:', err);
+    return [];
+  }
+}
+
+/**
+ * Fetches market indices (NIFTY 50, SENSEX, NIFTY BANK) from backend.
+ * Calls GET /api/portfolio/indices.
+ */
+export async function fetchIndices(): Promise<MarketIndex[]> {
+  if (isMockInvestEnabled()) return MARKET_INDICES;
+  try {
+    const token = await ensureAccessToken();
+    const baseUrl = getApiBaseUrl();
+
+    const response = await fetchWithTimeout(
+      `${baseUrl}/portfolio/indices`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+      5000
+    );
+
+    if (!response.ok) return MARKET_INDICES;
+    const data = await response.json();
+    if (!Array.isArray(data) || data.length === 0) return MARKET_INDICES;
+
+    return data.map((idx: any, i: number) => {
+      const fallback =
+        MARKET_INDICES.find((m) => m.id === idx.id) ||
+        MARKET_INDICES[i] || {
+          id: idx.id,
+          name: idx.name,
+          value: idx.level ?? 0,
+          changePct: idx.changePct ?? 0,
+          seed: i + 1,
+        };
+      return {
+        id: idx.id,
+        name: idx.name || fallback.name,
+        value: typeof idx.level === 'number' ? idx.level : (idx.value ?? fallback.value),
+        changePct: typeof idx.changePct === 'number' ? idx.changePct : fallback.changePct,
+        seed: fallback.seed,
+      };
+    });
+  } catch (err) {
+    console.warn('[API] Could not fetch indices, falling back to mock:', err);
+    return MARKET_INDICES;
+  }
+}
+
+/**
+ * Filters or searches instruments from backend catalog.
+ * Calls GET /api/portfolio/instruments?class=&q=&sort=&limit=.
+ */
+export async function searchInstruments(
+  filter?: string,
+  query?: string,
+  sort?: 'gainers' | 'losers',
+  limit?: number
+): Promise<Instrument[]> {
+  if (isMockInvestEnabled()) {
+    return filterMockInstruments(filter, query, sort, limit);
+  }
+  try {
+    const token = await ensureAccessToken();
+    const baseUrl = getApiBaseUrl();
+
+    const params = new URLSearchParams();
+    if (filter && filter !== 'all') {
+      params.append('class', filter);
+    }
+    if (query && query.trim()) {
+      params.append('q', query.trim());
+    }
+    if (sort) {
+      params.append('sort', sort);
+    }
+    if (limit) {
+      params.append('limit', String(limit));
+    }
+
+    const qs = params.toString();
+    const url = `${baseUrl}/portfolio/instruments${qs ? `?${qs}` : ''}`;
+
+    const response = await fetchWithTimeout(
+      url,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+      5000
+    );
+
+    if (!response.ok) {
+      return filterMockInstruments(filter, query, sort, limit);
+    }
+    const data = await response.json();
+    if (!Array.isArray(data)) {
+      return filterMockInstruments(filter, query, sort, limit);
+    }
+
+    return data.map((inst: any) => mapBackendInstrument(inst));
+  } catch (err) {
+    console.warn('[API] Could not fetch instruments, falling back to mock:', err);
+    return filterMockInstruments(filter, query, sort, limit);
+  }
+}
+
+function filterMockInstruments(
+  filter?: string,
+  query?: string,
+  sort?: 'gainers' | 'losers',
+  limit?: number
+): Instrument[] {
+  let list = [...INSTRUMENTS];
+  if (filter && filter !== 'all') {
+    list = list.filter((i) => i.assetClass === filter);
+  }
+  if (query && query.trim()) {
+    const q = query.trim().toLowerCase();
+    list = list.filter(
+      (i) =>
+        i.name.toLowerCase().includes(q) ||
+        i.symbol.toLowerCase().includes(q) ||
+        i.category.toLowerCase().includes(q)
+    );
+  }
+  if (sort === 'gainers') {
+    list = list.sort((a, b) => b.dayChangePct - a.dayChangePct);
+  } else if (sort === 'losers') {
+    list = list.sort((a, b) => a.dayChangePct - b.dayChangePct);
+  }
+  if (limit && limit > 0) {
+    list = list.slice(0, limit);
+  }
+  return list;
+}
+
+/**
+ * Fetches trade order history for authenticated user.
+ * Calls GET /api/portfolio/orders.
+ */
+export async function fetchOrders(): Promise<InvestOrder[]> {
+  if (isMockInvestEnabled()) return buildInitialOrders();
+  try {
+    const token = await ensureAccessToken();
+    const baseUrl = getApiBaseUrl();
+
+    const response = await fetchWithTimeout(
+      `${baseUrl}/portfolio/orders`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+      5000
+    );
+
+    if (!response.ok) return buildInitialOrders();
+    const data = await response.json();
+    if (!Array.isArray(data)) return buildInitialOrders();
+
+    return data.map((o: any) => ({
+      id: o.orderId,
+      instrumentId: o.instrumentId,
+      side: o.side,
+      kind: o.kind,
+      quantity: o.quantity,
+      price: o.executedPrice ?? o.limitPrice ?? 0,
+      amount: o.amount,
+      time: new Date(o.createdAt).getTime(),
+      status: o.status === 'CANCELLED' ? 'OPEN' : o.status,
+    }));
+  } catch (err) {
+    console.warn('[API] Could not fetch orders, falling back to mock:', err);
+    return buildInitialOrders();
+  }
+}
+
 

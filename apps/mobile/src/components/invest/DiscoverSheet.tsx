@@ -12,6 +12,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Colors } from '../../theme/colors';
 import { AssetClass, Instrument } from '../../types/invest';
 import { buildInstrumentSeries, formatINR, formatPct } from '../../utils/invest';
+import { isMockInvestEnabled, searchInstruments } from '../../services/api';
 import { CloseIcon } from '../icons/BudgetIcons';
 import { SearchIcon } from './InvestIcons';
 import { AssetLogo, Sparkline, toneFor } from './InvestPrimitives';
@@ -47,15 +48,45 @@ export function DiscoverSheet({
   const insets = useSafeAreaInsets();
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<DiscoverFilter>(initialFilter);
+  const [liveResults, setLiveResults] = useState<Instrument[] | null>(null);
 
   useEffect(() => {
     if (visible) {
       setFilter(initialFilter);
       setQuery('');
+      setLiveResults(null);
     }
   }, [visible, initialFilter]);
 
+  // Live search backend integration when mock mode is not forced
+  useEffect(() => {
+    if (!visible || isMockInvestEnabled()) {
+      setLiveResults(null);
+      return;
+    }
+    let isCancelled = false;
+    const timer = setTimeout(() => {
+      searchInstruments(filter === 'all' ? undefined : filter, query)
+        .then((res) => {
+          if (!isCancelled && Array.isArray(res)) {
+            setLiveResults(res);
+          }
+        })
+        .catch(() => {
+          if (!isCancelled) setLiveResults(null);
+        });
+    }, 200);
+
+    return () => {
+      isCancelled = true;
+      clearTimeout(timer);
+    };
+  }, [visible, filter, query]);
+
   const results = useMemo(() => {
+    if (liveResults !== null) {
+      return liveResults;
+    }
     const q = query.trim().toLowerCase();
     return instruments.filter((i) => {
       if (filter !== 'all' && i.assetClass !== filter) return false;
@@ -66,7 +97,7 @@ export function DiscoverSheet({
         i.category.toLowerCase().includes(q)
       );
     });
-  }, [instruments, filter, query]);
+  }, [liveResults, instruments, filter, query]);
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose} statusBarTranslucent>

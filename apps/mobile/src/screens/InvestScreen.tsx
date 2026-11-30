@@ -47,11 +47,23 @@ import {
   AllocationBucket,
   CashFlow,
   Holding,
+  Instrument,
   InvestOrder,
+  MarketIndex,
   OrderRequest,
   Sip,
 } from '../types/invest';
 import { bucketFor, computeXirr } from '../utils/invest';
+import {
+  BackendHoldingItem,
+  PortfolioSummary,
+  fetchHoldings,
+  fetchIndices,
+  fetchOrders,
+  fetchPortfolioSummary,
+  isMockInvestEnabled,
+  searchInstruments,
+} from '../services/api';
 
 type PriceMap = Record<string, { price: number; dayChangePct: number }>;
 
@@ -119,8 +131,14 @@ export function InvestScreen() {
   // ==========================================
   // State
   // ==========================================
+  const isMockInvest = isMockInvestEnabled();
+
   const [prices, setPrices] = useState<PriceMap>(initialPrices);
+  const [instruments, setInstruments] = useState<Instrument[]>(INSTRUMENTS);
+  const [indices, setIndices] = useState<MarketIndex[]>(MARKET_INDICES);
   const [holdings, setHoldings] = useState<Holding[]>(INITIAL_HOLDINGS);
+  const [backendHoldings, setBackendHoldings] = useState<BackendHoldingItem[]>([]);
+  const [summary, setSummary] = useState<PortfolioSummary | null>(null);
   const [cashflows, setCashflows] = useState<CashFlow[]>(() => buildInitialCashflows());
   const [orders, setOrders] = useState<InvestOrder[]>(() => buildInitialOrders());
   const [sips, setSips] = useState<Sip[]>(INITIAL_SIPS);
@@ -137,8 +155,71 @@ export function InvestScreen() {
   pricesRef.current = prices;
 
   // ==========================================
-  // Live price ticks (stocks + metals) while the tab is visible
+  // Backend data fetching & polling
   // ==========================================
+  const loadData = useCallback(async () => {
+    if (isMockInvestEnabled()) return;
+
+    try {
+      const [summaryRes, holdingsRes, indicesRes, instRes, ordersRes] = await Promise.all([
+        fetchPortfolioSummary(),
+        fetchHoldings(),
+        fetchIndices(),
+        searchInstruments('all'),
+        fetchOrders(),
+      ]);
+
+      if (summaryRes) {
+        setSummary(summaryRes);
+      }
+
+      if (holdingsRes) {
+        setBackendHoldings(holdingsRes);
+        if (holdingsRes.length > 0) {
+          setHoldings(
+            holdingsRes.map((h) => ({
+              instrumentId: h.instrumentId,
+              quantity: h.quantity,
+              avgPrice: h.avgPrice,
+            }))
+          );
+        }
+      }
+
+      if (indicesRes && indicesRes.length > 0) {
+        setIndices(indicesRes);
+      }
+
+      if (instRes && instRes.length > 0) {
+        setInstruments(instRes);
+        setPrices((prev) => {
+          const next = { ...prev };
+          for (const item of instRes) {
+            next[item.id] = { price: item.price, dayChangePct: item.dayChangePct };
+          }
+          return next;
+        });
+      }
+
+      if (ordersRes && ordersRes.length > 0) {
+        setOrders(ordersRes);
+      }
+    } catch (err) {
+      console.warn('[InvestScreen] Error fetching live data, keeping mock fallback:', err);
+    }
+  }, []);
+
+  // Poll every 30 seconds while the screen is focused in live mode
+  useEffect(() => {
+    if (!isFocused || isMockInvest) return;
+    loadData();
+    const interval = setInterval(() => {
+      loadData();
+    }, 30000);
+    return () => clearInterval(interval);
+  }, [isFocused, isMockInvest, loadData]);
+
+  // Live price ticks (stocks + metals) ONLY while mock flag is ON
   const tickPrices = useCallback((intensity = 1) => {
     setPrices((prev) => {
       const next: PriceMap = { ...prev };
@@ -156,34 +237,74 @@ export function InvestScreen() {
   }, []);
 
   useEffect(() => {
-    if (!isFocused) return;
+    if (!isFocused || !isMockInvest) return;
     const id = setInterval(() => tickPrices(), TICK_MS);
     return () => clearInterval(id);
-  }, [isFocused, tickPrices]);
+  }, [isFocused, isMockInvest, tickPrices]);
 
-  const onRefresh = useCallback(() => {
+  // Pull-to-refresh
+  const onRefresh = useCallback(async () => {
     setRefreshing(true);
-    tickPrices(3);
-    setTimeout(() => setRefreshing(false), 700);
-  }, [tickPrices]);
+    if (isMockInvest) {
+      tickPrices(3);
+    } else {
+      await loadData();
+    }
+    setRefreshing(false);
+  }, [isMockInvest, tickPrices, loadData]);
 
   // ==========================================
   // Portfolio analytics
   // ==========================================
-  const holdingRows: HoldingRowData[] = useMemo(
-    () =>
-      holdings
-        .filter((h) => INSTRUMENT_MAP[h.instrumentId])
-        .map((h) => ({
-          instrument: INSTRUMENT_MAP[h.instrumentId],
-          holding: h,
-          price: prices[h.instrumentId].price,
-          dayChangePct: prices[h.instrumentId].dayChangePct,
-        })),
-    [holdings, prices]
-  );
+  const holdingRows: HoldingRowData[] = useMemo(() => {
+    if (!isMockInvest && backendHoldings.length > 0) {
+      return backendHoldings.map((bh) => {
+        const inst =
+          instruments.find((i) => i.id === bh.instrumentId) ||
+          INSTRUMENT_MAP[bh.instrumentId] || {
+            id: bh.instrumentId,
+            symbol: bh.instrument.symbol,
+            name: bh.instrument.name,
+            assetClass: bh.instrument.assetClass as any,
+            category: bh.instrument.category,
+            price: bh.currentPrice,
+            dayChangePct: bh.instrument.dayChangePct,
+            logoText: bh.instrument.symbol.slice(0, 4),
+            logoColor: '#065F46',
+            seed: 42,
+            unit: (bh.instrument.unit as any) || 'share',
+            about: bh.instrument.about || '',
+            stats: [],
+          };
 
-  const { currentValue, investedValue, dayChange, dayChangePct } = useMemo(() => {
+        const live = prices[bh.instrumentId];
+        const price = live?.price ?? bh.currentPrice ?? inst.price;
+        const dayChangePct = live?.dayChangePct ?? bh.instrument.dayChangePct ?? inst.dayChangePct;
+
+        return {
+          instrument: inst,
+          holding: {
+            instrumentId: bh.instrumentId,
+            quantity: bh.quantity,
+            avgPrice: bh.avgPrice,
+          },
+          price,
+          dayChangePct,
+        };
+      });
+    }
+
+    return holdings
+      .filter((h) => INSTRUMENT_MAP[h.instrumentId])
+      .map((h) => ({
+        instrument: INSTRUMENT_MAP[h.instrumentId],
+        holding: h,
+        price: prices[h.instrumentId]?.price ?? INSTRUMENT_MAP[h.instrumentId]?.price,
+        dayChangePct: prices[h.instrumentId]?.dayChangePct ?? INSTRUMENT_MAP[h.instrumentId]?.dayChangePct,
+      }));
+  }, [isMockInvest, backendHoldings, holdings, instruments, prices]);
+
+  const mockCalculations = useMemo(() => {
     let current = 0;
     let invested = 0;
     let day = 0;
@@ -202,12 +323,52 @@ export function InvestScreen() {
     };
   }, [holdingRows]);
 
-  const xirr = useMemo(
-    () => computeXirr([...cashflows, { date: Date.now(), amount: currentValue }]),
-    [cashflows, currentValue]
+  const mockXirr = useMemo(
+    () => computeXirr([...cashflows, { date: Date.now(), amount: mockCalculations.currentValue }]),
+    [cashflows, mockCalculations.currentValue]
   );
 
+  const heroValues = useMemo(() => {
+    if (!isMockInvest && summary) {
+      const base = summary.currentValue - summary.dayChange;
+      const dayPct = base > 0 ? (summary.dayChange / base) * 100 : 0;
+      return {
+        currentValue: summary.currentValue,
+        investedValue: summary.invested,
+        dayChange: summary.dayChange,
+        dayChangePct: dayPct,
+        xirr: summary.xirr,
+      };
+    }
+    return {
+      currentValue: mockCalculations.currentValue,
+      investedValue: mockCalculations.investedValue,
+      dayChange: mockCalculations.dayChange,
+      dayChangePct: mockCalculations.dayChangePct,
+      xirr: mockXirr,
+    };
+  }, [isMockInvest, summary, mockCalculations, mockXirr]);
+
   const { slices, buckets } = useMemo(() => {
+    if (!isMockInvest && summary?.allocation) {
+      const eq = summary.allocation.EQUITY.value;
+      const dt = summary.allocation.DEBT.value;
+      const cmd = summary.allocation.COMMODITY.value;
+
+      const b: Record<AllocationBucket, number> = {
+        equity: eq,
+        debt: dt,
+        commodities: cmd,
+      };
+
+      const s: AllocationSlice[] = [
+        { key: 'stocks', label: 'Equity / Stocks', value: eq, color: Colors.forestGreen },
+        { key: 'debt', label: 'Debt & liquid', value: dt, color: Colors.navyBlue },
+        { key: 'gold', label: 'Digital gold & metals', value: cmd, color: '#B45309' },
+      ];
+      return { slices: s, buckets: b };
+    }
+
     const byClass = { stocks: 0, equityFunds: 0, debt: 0, gold: 0, silver: 0 };
     const b: Record<AllocationBucket, number> = { equity: 0, debt: 0, commodities: 0 };
     holdingRows.forEach(({ instrument, holding, price }) => {
@@ -228,7 +389,7 @@ export function InvestScreen() {
       { key: 'silver', label: 'Digital silver', value: byClass.silver, color: '#94A3B8' },
     ];
     return { slices: s, buckets: b };
-  }, [holdingRows]);
+  }, [isMockInvest, summary, holdingRows]);
 
   const targets: Record<AllocationBucket, number> = {
     equity: TARGET_ALLOCATION.equity,
@@ -237,10 +398,11 @@ export function InvestScreen() {
   };
 
   const rebalance: RebalanceSuggestion | null = useMemo(() => {
-    if (currentValue <= 0) return null;
+    const curVal = heroValues.currentValue;
+    if (curVal <= 0) return null;
     let worst: { bucket: AllocationBucket; gap: number } | null = null;
     (Object.keys(targets) as AllocationBucket[]).forEach((bucket) => {
-      const pct = (buckets[bucket] / currentValue) * 100;
+      const pct = (buckets[bucket] / curVal) * 100;
       const gap = targets[bucket] - pct;
       if (gap > 5 && (!worst || gap > worst.gap)) worst = { bucket, gap };
     });
@@ -248,15 +410,14 @@ export function InvestScreen() {
     const { bucket } = worst as { bucket: AllocationBucket; gap: number };
     const t = targets[bucket] / 100;
     // Fresh money x such that (current + x) / (total + x) = target
-    const raw = (t * currentValue - buckets[bucket]) / (1 - t);
+    const raw = (t * curVal - buckets[bucket]) / (1 - t);
     const amount = Math.ceil(raw / 100) * 100;
     return {
       bucket,
       amount,
-      instrumentName: INSTRUMENT_MAP[REBALANCE_INSTRUMENT[bucket]].name,
+      instrumentName: INSTRUMENT_MAP[REBALANCE_INSTRUMENT[bucket]]?.name || REBALANCE_INSTRUMENT[bucket],
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [buckets, currentValue]);
+  }, [buckets, heroValues.currentValue, targets]);
 
   const surplusRows: SurplusRow[] = useMemo(
     () =>
@@ -428,11 +589,11 @@ export function InvestScreen() {
         }
       >
         <PortfolioHeroCard
-          currentValue={currentValue}
-          investedValue={investedValue}
-          dayChange={dayChange}
-          dayChangePct={dayChangePct}
-          xirr={xirr}
+          currentValue={heroValues.currentValue}
+          investedValue={heroValues.investedValue}
+          dayChange={heroValues.dayChange}
+          dayChangePct={heroValues.dayChangePct}
+          xirr={heroValues.xirr}
           hidden={hidden}
           onToggleHidden={() => setHidden((h) => !h)}
         />
@@ -450,11 +611,15 @@ export function InvestScreen() {
         </View>
 
         <View style={styles.section}>
-          <IndicesStrip indices={MARKET_INDICES} />
+          <IndicesStrip indices={indices} />
         </View>
 
         <View style={styles.section}>
-          <PerformanceCard currentValue={currentValue} investedValue={investedValue} hidden={hidden} />
+          <PerformanceCard
+            currentValue={heroValues.currentValue}
+            investedValue={heroValues.investedValue}
+            hidden={hidden}
+          />
         </View>
 
         <View style={styles.section}>
@@ -488,7 +653,7 @@ export function InvestScreen() {
         <View style={styles.section}>
           <AllocationCard
             slices={slices}
-            total={currentValue}
+            total={heroValues.currentValue}
             buckets={buckets}
             targets={targets}
             profile={TARGET_ALLOCATION.profile}
@@ -519,7 +684,7 @@ export function InvestScreen() {
 
         <View style={styles.section}>
           <MoversSection
-            instruments={INSTRUMENTS}
+            instruments={instruments}
             prices={prices}
             onSelect={(inst) => openTrade({ instrumentId: inst.id, step: 'detail' })}
             onSeeAll={() => openDiscover('all')}
@@ -558,7 +723,7 @@ export function InvestScreen() {
       <DiscoverSheet
         visible={discover.visible}
         initialFilter={discover.filter}
-        instruments={INSTRUMENTS}
+        instruments={instruments}
         prices={prices}
         heldIds={heldIds}
         onClose={() => setDiscover((d) => ({ ...d, visible: false }))}
