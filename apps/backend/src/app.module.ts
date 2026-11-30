@@ -9,6 +9,7 @@ import { PortfolioModule } from './portfolio/portfolio.module';
 import { BudgetModule } from './budget/budget.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { TransactionsModule } from './transactions/transactions.module';
+import { MarketDataModule } from './market-data/market-data.module';
 
 
 @Module({
@@ -21,6 +22,7 @@ import { TransactionsModule } from './transactions/transactions.module';
     BudgetModule,
     PrismaModule,
     TransactionsModule,
+    MarketDataModule,
   ],
   controllers: [AppController],
   providers: [AppService],
